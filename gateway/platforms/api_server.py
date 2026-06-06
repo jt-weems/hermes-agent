@@ -4348,3 +4348,11 @@ def get_hermes_extension_info() -> dict:
         "description": "Per-request Docker container constraints",
         "schema": HERMES_EXTENSION_SCHEMA
     }
+
+# v0.2 additions to schema
+HERMES_CONSTRAINTS_SCHEMA["properties"].update({
+    "cap_drop": {"type": "array", "items": {"type": "string"}, "description": "Capabilities to drop"},
+    "cap_add": {"type": "array", "items": {"type": "string"}, "description": "Capabilities to add"},
+    "user": {"type": "string", "description": "User to run as (e.g. '1000:1000')"},
+    "shm_size": {"type": "string", "description": "Size of /dev/shm (e.g. '64m')"}
+})

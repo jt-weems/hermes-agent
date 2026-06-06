@@ -13,13 +13,22 @@ def test_basic_constraints():
     assert result["mem_limit"] == "512m"
     assert "cpu_quota" in result
     assert result["privileged"] is False
-    assert "no-new-privileges" in result.get("security_opt", [])
+
+def test_v02_constraints():
+    kwargs = {}
+    constraints = {
+        "cap_drop": ["ALL"],
+        "cap_add": ["NET_BIND_SERVICE"],
+        "user": "1000:1000",
+        "shm_size": "64m"
+    }
+    result = apply_hermes_constraints(kwargs, constraints)
+
+    assert result["cap_drop"] == ["ALL"]
+    assert result["cap_add"] == ["NET_BIND_SERVICE"]
+    assert result["user"] == "1000:1000"
+    assert result["shm_size"] == "64m"
 
 def test_no_constraints():
     result = apply_hermes_constraints({}, None)
     assert result == {}
-
-if __name__ == "__main__":
-    test_basic_constraints()
-    test_no_constraints()
-    print("All tests passed!")

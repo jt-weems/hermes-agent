@@ -1,20 +1,24 @@
 # Hermes Broker API Extension
 
-**Status**: v0.1
+**Status**: v0.2
 **Branch**: feature/broker-api-extension
 
 Extends the OpenAI-compatible API with a `hermes` object for per-request Docker container constraints.
 
-## Supported Constraints
+## Supported Constraints (v0.2)
 
-| Field            | Type   | Example     | Description                     |
-|------------------|--------|-------------|---------------------------------|
-| memory_limit     | str    | "1g"        | Container memory limit          |
-| cpu_limit        | str    | "2.0"       | CPU cores (as float)            |
-| privileged       | bool   | false       | Run container in privileged mode|
-| network_mode     | str    | "bridge"    | Network mode                    |
-| security_opt     | list   | ["no-new-privileges"] | Security options       |
-| read_only        | bool   | true        | Mount root filesystem read-only |
+| Field            | Type   | Example                  | Description                          |
+|------------------|--------|--------------------------|--------------------------------------|
+| memory_limit     | str    | "1g"                     | Container memory limit               |
+| cpu_limit        | str    | "2.0"                    | CPU cores (as float)                 |
+| privileged       | bool   | false                    | Run container in privileged mode     |
+| network_mode     | str    | "bridge"                 | Docker network mode                  |
+| security_opt     | list   | ["no-new-privileges"]    | Security options                     |
+| read_only        | bool   | true                     | Mount root filesystem read-only      |
+| cap_drop         | list   | ["ALL"]                  | Capabilities to drop                 |
+| cap_add          | list   | ["NET_BIND_SERVICE"]     | Capabilities to add                  |
+| user             | str    | "1000:1000"              | User to run container as             |
+| shm_size         | str    | "64m"                    | Size of /dev/shm                     |
 
 ## Request Example
 
@@ -26,7 +30,8 @@ Extends the OpenAI-compatible API with a `hermes` object for per-request Docker 
     "constraints": {
       "memory_limit": "1g",
       "cpu_limit": "2.0",
-      "privileged": false
+      "cap_drop": ["ALL"],
+      "user": "1000:1000"
     }
   }
 }
@@ -36,8 +41,4 @@ Extends the OpenAI-compatible API with a `hermes` object for per-request Docker 
 - `tools/environments/docker.py`
 - `gateway/platforms/api_server.py`
 - `tests/broker/test_container_constraints.py`
-
-## Next (v0.2 ideas)
-- Volume mounts
-- Capability drops
-- User/UID mapping
+- `BROKER.md`
