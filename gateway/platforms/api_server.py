@@ -4356,3 +4356,12 @@ HERMES_CONSTRAINTS_SCHEMA["properties"].update({
     "user": {"type": "string", "description": "User to run as (e.g. '1000:1000')"},
     "shm_size": {"type": "string", "description": "Size of /dev/shm (e.g. '64m')"}
 })
+
+# v0.3 additions to schema
+HERMES_CONSTRAINTS_SCHEMA["properties"].update({
+    "auto_remove": {"type": "boolean", "description": "Automatically remove container after exit"},
+    "environment": {"type": "object", "description": "Environment variables"},
+    "working_dir": {"type": "string", "description": "Working directory inside container"},
+    "labels": {"type": "object", "description": "Container labels"},
+    "pids_limit": {"type": "integer", "description": "Maximum number of processes"}
+})

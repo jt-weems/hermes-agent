@@ -29,6 +29,23 @@ def test_v02_constraints():
     assert result["user"] == "1000:1000"
     assert result["shm_size"] == "64m"
 
+def test_v03_constraints():
+    kwargs = {}
+    constraints = {
+        "auto_remove": True,
+        "environment": {"API_KEY": "secret"},
+        "working_dir": "/app",
+        "labels": {"app": "hermes"},
+        "pids_limit": 100
+    }
+    result = apply_hermes_constraints(kwargs, constraints)
+
+    assert result["auto_remove"] is True
+    assert result["environment"] == {"API_KEY": "secret"}
+    assert result["working_dir"] == "/app"
+    assert result["labels"] == {"app": "hermes"}
+    assert result["pids_limit"] == 100
+
 def test_no_constraints():
     result = apply_hermes_constraints({}, None)
     assert result == {}
