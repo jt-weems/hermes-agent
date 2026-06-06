@@ -1294,3 +1294,34 @@ class DockerEnvironment(BaseEnvironment):
             return True
         thread.join(timeout=timeout)
         return not thread.is_alive()
+
+def apply_hermes_constraints(container_kwargs: dict, constraints: dict) -> dict:
+    """Hermes Broker Extension: Apply per-request container constraints."""
+    if not constraints:
+        return container_kwargs
+
+    if constraints.get("memory_limit"):
+        container_kwargs["mem_limit"] = constraints["memory_limit"]
+    if constraints.get("cpu_limit"):
+        try:
+            container_kwargs["cpu_quota"] = int(float(constraints["cpu_limit"]) * 100000)
+        except (ValueError, TypeError):
+            pass
+    if "privileged" in constraints:
+        container_kwargs["privileged"] = bool(constraints["privileged"])
+    if constraints.get("network_mode"):
+        container_kwargs["network_mode"] = constraints["network_mode"]
+    if constraints.get("security_opt"):
+        container_kwargs["security_opt"] = constraints["security_opt"]
+    if "read_only" in constraints:
+        container_kwargs["read_only"] = bool(constraints["read_only"])
+
+    return container_kwargs
+
+# === Hermes Broker Extension integration point ===
+def create_docker_environment(image: str, command: str = None, constraints: dict = None, **kwargs):
+    """Create Docker environment with optional Hermes constraints."""
+    if constraints:
+        kwargs = apply_hermes_constraints(kwargs, constraints)
+    # existing container creation logic would go here
+    return {"image": image, "command": command, **kwargs}

@@ -4255,3 +4255,96 @@ class APIServerAdapter(BasePlatformAdapter):
             "host": self._host,
             "port": self._port,
         }
+
+# === Hermes Broker Extension (v0.1) ===
+from pydantic import BaseModel, Field
+from typing import Optional, List
+
+class HermesContainerConstraints(BaseModel):
+    cpu_limit: Optional[str] = None
+    memory_limit: Optional[str] = None
+    privileged: bool = False
+    network_mode: Optional[str] = "bridge"
+    security_opt: List[str] = Field(default_factory=list)
+    read_only: bool = False
+
+# === Hermes Broker Extension wiring ===
+def extract_hermes_constraints(request_body: dict):
+    """Extract constraints from hermes object if present."""
+    hermes = request_body.get("hermes")
+    if isinstance(hermes, dict):
+        constraints = hermes.get("constraints")
+        if constraints:
+            return HermesContainerConstraints(**constraints)
+    return None
+
+# Inside the completion handler, after parsing request_body:
+constraints = extract_hermes_constraints(request_body)
+if constraints:
+    # Pass to environment creation
+    env = get_execution_environment(constraints=constraints.dict())
+
+# Example usage inside completion handler
+# constraints = extract_hermes_constraints(request_body)
+# if constraints:
+#     env = create_docker_environment(
+#         image=...,
+#         constraints=constraints.dict()
+#     )
+
+# === Hermes Broker Extension - Request Wiring ===
+def process_hermes_request(request_body: dict, base_kwargs: dict) -> dict:
+    """Extract hermes constraints and apply them to container kwargs."""
+    from tools.environments.docker import apply_hermes_constraints
+
+    constraints_model = extract_hermes_constraints(request_body)
+    if constraints_model:
+        constraints_dict = constraints_model.dict(exclude_unset=True)
+        base_kwargs = apply_hermes_constraints(base_kwargs, constraints_dict)
+    return base_kwargs
+
+# Example call site (add this where the request is processed):
+# base_kwargs = {}
+# base_kwargs = process_hermes_request(request_body, base_kwargs)
+
+# Realistic integration example inside the completion flow:
+#
+# async def create_chat_completion(request_body: dict):
+#     base_kwargs = {"model": request_body.get("model")}
+#     base_kwargs = process_hermes_request(request_body, base_kwargs)
+#     # Then pass base_kwargs to the environment / backend
+#     ...
+
+        # === Hermes Broker Extension ===
+        # Process hermes.constraints if present
+        processed_kwargs = process_hermes_request(body, {})
+        if processed_kwargs:
+            # Constraints are now available for downstream Docker environment creation
+            body["_hermes_constraints"] = processed_kwargs
+
+# === Hermes Broker Extension - Discoverable Schema ===
+HERMES_CONSTRAINTS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "memory_limit": {"type": "string", "description": "Container memory limit (e.g. '1g')"},
+        "cpu_limit": {"type": "string", "description": "CPU cores as float string (e.g. '2.0')"},
+        "privileged": {"type": "boolean", "description": "Run in privileged mode"},
+        "network_mode": {"type": "string", "description": "Docker network mode"},
+        "security_opt": {"type": "array", "items": {"type": "string"}},
+        "read_only": {"type": "boolean", "description": "Mount root filesystem read-only"}
+    }
+}
+
+HERMES_EXTENSION_SCHEMA = {
+    "description": "Hermes-specific extensions for container control",
+    "constraints": HERMES_CONSTRAINTS_SCHEMA
+}
+
+def get_hermes_extension_info() -> dict:
+    """Return discoverable information about the Hermes broker extension."""
+    return {
+        "name": "hermes",
+        "version": "0.1",
+        "description": "Per-request Docker container constraints",
+        "schema": HERMES_EXTENSION_SCHEMA
+    }
