@@ -1701,6 +1701,36 @@ class APIServerAdapter(BasePlatformAdapter):
 
         stream = _coerce_request_bool(body.get("stream"), default=False)
 
+        # Hermes Broker extension: optional per-request container constraints
+        # (body.hermes.constraints), validated + clamped to the server policy.
+        # The disposition is echoed back to the caller (headers + hermes.broker
+        # body) so nothing fails or is weakened blindly. No-op unless
+        # BROKER_ENABLED; BROKER_STRICT turns an un-honorable request into a 409.
+        from gateway.broker import evaluate_request, BrokerValidationError
+        try:
+            broker = evaluate_request(body)
+        except BrokerValidationError as exc:
+            return web.json_response(_openai_error(str(exc)), status=400)
+        broker_overrides = broker.overrides
+        broker_headers = {"X-Hermes-Broker": broker.status}
+        if broker.adjustments:
+            broker_headers["X-Hermes-Broker-Adjustments"] = " | ".join(broker.adjustments)[:480]
+        if broker.applied:
+            broker_headers["X-Hermes-Broker-Applied"] = json.dumps(broker.applied, separators=(",", ":"))[:480]
+        if broker.adjustments:
+            logger.info("Hermes broker [%s]: %s", broker.status, "; ".join(broker.adjustments))
+        if broker.status == "rejected":
+            return web.json_response(
+                _openai_error(
+                    "hermes.constraints could not be honored as requested: "
+                    + "; ".join(broker.adjustments),
+                    err_type="invalid_request_error",
+                    code="broker_constraints_rejected",
+                ),
+                status=409,
+                headers=broker_headers,
+            )
+
         # Extract system message (becomes ephemeral system prompt layered ON TOP of core)
         system_prompt = None
         conversation_messages: List[Dict[str, str]] = []
@@ -1869,6 +1899,13 @@ class APIServerAdapter(BasePlatformAdapter):
             # side-by-side with ``tool_start_callback``/``tool_complete_callback``.
             # The structured callbacks are strictly richer (they carry the
             # tool_call id), so they own the chat-completions SSE channel.
+            #
+            # Broker: register per-session container constraints before the
+            # agent (and its sandbox) start; cleared when the agent finishes.
+            if broker_overrides:
+                from tools.terminal_tool import register_task_env_overrides
+                register_task_env_overrides(session_id, broker_overrides)
+
             agent_ref = [None]
             agent_task = asyncio.ensure_future(self._run_agent(
                 user_message=user_message,
@@ -1884,22 +1921,36 @@ class APIServerAdapter(BasePlatformAdapter):
             # Ensure SSE drain loops can terminate without relying on polling
             # agent_task.done(), which can race with queue timeout checks.
             agent_task.add_done_callback(lambda _fut: _stream_q.put(None))
+            if broker_overrides:
+                from tools.terminal_tool import clear_task_env_overrides
+                agent_task.add_done_callback(
+                    lambda _fut: clear_task_env_overrides(session_id)
+                )
 
             return await self._write_sse_chat_completion(
                 request, completion_id, model_name, created, _stream_q,
                 agent_task, agent_ref, session_id=session_id,
                 gateway_session_key=gateway_session_key,
+                extra_headers=broker_headers,
             )
 
         # Non-streaming: run the agent (with optional Idempotency-Key)
         async def _compute_completion():
-            return await self._run_agent(
-                user_message=user_message,
-                conversation_history=history,
-                ephemeral_system_prompt=system_prompt,
-                session_id=session_id,
-                gateway_session_key=gateway_session_key,
-            )
+            if broker_overrides:
+                from tools.terminal_tool import register_task_env_overrides
+                register_task_env_overrides(session_id, broker_overrides)
+            try:
+                return await self._run_agent(
+                    user_message=user_message,
+                    conversation_history=history,
+                    ephemeral_system_prompt=system_prompt,
+                    session_id=session_id,
+                    gateway_session_key=gateway_session_key,
+                )
+            finally:
+                if broker_overrides:
+                    from tools.terminal_tool import clear_task_env_overrides
+                    clear_task_env_overrides(session_id)
 
         idempotency_key = request.headers.get("Idempotency-Key")
         if idempotency_key:
@@ -1943,6 +1994,7 @@ class APIServerAdapter(BasePlatformAdapter):
         }
         if gateway_session_key:
             response_headers["X-Hermes-Session-Key"] = gateway_session_key
+        response_headers.update(broker_headers)
 
         # Hard-fail path: no usable assistant text AND a real failure → 5xx
         # with OpenAI-style error envelope so SDK clients raise instead of
@@ -1999,12 +2051,14 @@ class APIServerAdapter(BasePlatformAdapter):
             if err_msg:
                 response_headers["X-Hermes-Error"] = err_msg[:200]
 
+        if broker.status != "none":
+            response_data.setdefault("hermes", {})["broker"] = broker.to_dict()
         return web.json_response(response_data, headers=response_headers)
 
     async def _write_sse_chat_completion(
         self, request: "web.Request", completion_id: str, model: str,
         created: int, stream_q, agent_task, agent_ref=None, session_id: str = None,
-        gateway_session_key: str = None,
+        gateway_session_key: str = None, extra_headers: dict = None,
     ) -> "web.StreamResponse":
         """Write real streaming SSE from agent's stream_delta_callback queue.
 
@@ -2029,6 +2083,8 @@ class APIServerAdapter(BasePlatformAdapter):
             sse_headers["X-Hermes-Session-Id"] = session_id
         if gateway_session_key:
             sse_headers["X-Hermes-Session-Key"] = gateway_session_key
+        if extra_headers:
+            sse_headers.update(extra_headers)
         response = web.StreamResponse(status=200, headers=sse_headers)
         await response.prepare(request)
 
@@ -4255,113 +4311,3 @@ class APIServerAdapter(BasePlatformAdapter):
             "host": self._host,
             "port": self._port,
         }
-
-# === Hermes Broker Extension (v0.1) ===
-from pydantic import BaseModel, Field
-from typing import Optional, List
-
-class HermesContainerConstraints(BaseModel):
-    cpu_limit: Optional[str] = None
-    memory_limit: Optional[str] = None
-    privileged: bool = False
-    network_mode: Optional[str] = "bridge"
-    security_opt: List[str] = Field(default_factory=list)
-    read_only: bool = False
-
-# === Hermes Broker Extension wiring ===
-def extract_hermes_constraints(request_body: dict):
-    """Extract constraints from hermes object if present."""
-    hermes = request_body.get("hermes")
-    if isinstance(hermes, dict):
-        constraints = hermes.get("constraints")
-        if constraints:
-            return HermesContainerConstraints(**constraints)
-    return None
-
-# Inside the completion handler, after parsing request_body:
-constraints = extract_hermes_constraints(request_body)
-if constraints:
-    # Pass to environment creation
-    env = get_execution_environment(constraints=constraints.dict())
-
-# Example usage inside completion handler
-# constraints = extract_hermes_constraints(request_body)
-# if constraints:
-#     env = create_docker_environment(
-#         image=...,
-#         constraints=constraints.dict()
-#     )
-
-# === Hermes Broker Extension - Request Wiring ===
-def process_hermes_request(request_body: dict, base_kwargs: dict) -> dict:
-    """Extract hermes constraints and apply them to container kwargs."""
-    from tools.environments.docker import apply_hermes_constraints
-
-    constraints_model = extract_hermes_constraints(request_body)
-    if constraints_model:
-        constraints_dict = constraints_model.dict(exclude_unset=True)
-        base_kwargs = apply_hermes_constraints(base_kwargs, constraints_dict)
-    return base_kwargs
-
-# Example call site (add this where the request is processed):
-# base_kwargs = {}
-# base_kwargs = process_hermes_request(request_body, base_kwargs)
-
-# Realistic integration example inside the completion flow:
-#
-# async def create_chat_completion(request_body: dict):
-#     base_kwargs = {"model": request_body.get("model")}
-#     base_kwargs = process_hermes_request(request_body, base_kwargs)
-#     # Then pass base_kwargs to the environment / backend
-#     ...
-
-        # === Hermes Broker Extension ===
-        # Process hermes.constraints if present
-        processed_kwargs = process_hermes_request(body, {})
-        if processed_kwargs:
-            # Constraints are now available for downstream Docker environment creation
-            body["_hermes_constraints"] = processed_kwargs
-
-# === Hermes Broker Extension - Discoverable Schema ===
-HERMES_CONSTRAINTS_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "memory_limit": {"type": "string", "description": "Container memory limit (e.g. '1g')"},
-        "cpu_limit": {"type": "string", "description": "CPU cores as float string (e.g. '2.0')"},
-        "privileged": {"type": "boolean", "description": "Run in privileged mode"},
-        "network_mode": {"type": "string", "description": "Docker network mode"},
-        "security_opt": {"type": "array", "items": {"type": "string"}},
-        "read_only": {"type": "boolean", "description": "Mount root filesystem read-only"}
-    }
-}
-
-HERMES_EXTENSION_SCHEMA = {
-    "description": "Hermes-specific extensions for container control",
-    "constraints": HERMES_CONSTRAINTS_SCHEMA
-}
-
-def get_hermes_extension_info() -> dict:
-    """Return discoverable information about the Hermes broker extension."""
-    return {
-        "name": "hermes",
-        "version": "0.1",
-        "description": "Per-request Docker container constraints",
-        "schema": HERMES_EXTENSION_SCHEMA
-    }
-
-# v0.2 additions to schema
-HERMES_CONSTRAINTS_SCHEMA["properties"].update({
-    "cap_drop": {"type": "array", "items": {"type": "string"}, "description": "Capabilities to drop"},
-    "cap_add": {"type": "array", "items": {"type": "string"}, "description": "Capabilities to add"},
-    "user": {"type": "string", "description": "User to run as (e.g. '1000:1000')"},
-    "shm_size": {"type": "string", "description": "Size of /dev/shm (e.g. '64m')"}
-})
-
-# v0.3 additions to schema
-HERMES_CONSTRAINTS_SCHEMA["properties"].update({
-    "auto_remove": {"type": "boolean", "description": "Automatically remove container after exit"},
-    "environment": {"type": "object", "description": "Environment variables"},
-    "working_dir": {"type": "string", "description": "Working directory inside container"},
-    "labels": {"type": "object", "description": "Container labels"},
-    "pids_limit": {"type": "integer", "description": "Maximum number of processes"}
-})

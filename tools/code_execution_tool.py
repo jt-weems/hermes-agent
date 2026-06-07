@@ -600,7 +600,7 @@ def _get_or_create_env(task_id: str):
         _active_environments, _env_lock, _create_environment,
         _get_env_config, _last_activity, _start_cleanup_thread,
         _creation_locks, _creation_locks_lock, _task_env_overrides,
-        _resolve_container_task_id,
+        _resolve_container_task_id, _merge_container_overrides,
     )
 
     effective_task_id = _resolve_container_task_id(task_id)
@@ -650,6 +650,7 @@ def _get_or_create_env(task_id: str):
                 "docker_volumes": config.get("docker_volumes", []),
                 "docker_run_as_host_user": config.get("docker_run_as_host_user", False),
             }
+            container_config = _merge_container_overrides(container_config, overrides)
 
         ssh_config = None
         if env_type == "ssh":

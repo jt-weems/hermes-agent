@@ -951,9 +951,15 @@ def register_task_env_overrides(task_id: str, overrides: Dict[str, Any]):
     per-task sandbox settings (e.g., a custom Dockerfile for the Modal image).
 
     Supported override keys:
-        - modal_image: str -- Path to Dockerfile or Docker Hub image name
-        - docker_image: str -- Docker image name
+        - modal_image / docker_image / singularity_image / daytona_image: str
+          -- per-task image (Dockerfile path or registry name)
         - cwd: str -- Working directory inside the sandbox
+        - container_cpu / container_memory / container_disk -- per-task
+          resource limits (override the global TERMINAL_CONTAINER_* config)
+        - docker_env: dict -- extra env vars, merged into the sandbox env
+        - docker_extra_args: list[str] -- extra ``docker run`` flag tokens,
+          appended after the defaults. Used by the API broker
+          (gateway/broker.py) to pass per-request container hardening.
 
     Args:
         task_id: The rollout's unique task identifier
@@ -1010,6 +1016,44 @@ def _resolve_container_task_id(task_id: Optional[str]) -> str:
     if task_id and task_id in _task_env_overrides:
         return task_id
     return "default"
+
+
+# Container-config keys an infrastructure override (e.g. the API broker via
+# register_task_env_overrides) may set per task. Scalars replace the global
+# default; docker_env is shallow-merged; docker_extra_args is appended so the
+# global defaults AND the per-request hardening flags both apply (docker run
+# resolves duplicate flags last-wins, and the per-request flags come last).
+_OVERRIDABLE_CONTAINER_KEYS = (
+    "container_cpu",
+    "container_memory",
+    "container_disk",
+    "container_persistent",
+    "docker_run_as_host_user",
+)
+
+
+def _merge_container_overrides(
+    container_config: Dict[str, Any], overrides: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Merge per-task overrides into a container_config dict (mutated in place).
+
+    Lets an infrastructure caller tighten one task's sandbox without touching
+    the process-global env config. No-op when either argument is empty.
+    """
+    if not overrides or not container_config:
+        return container_config
+    for key in _OVERRIDABLE_CONTAINER_KEYS:
+        if key in overrides:
+            container_config[key] = overrides[key]
+    if isinstance(overrides.get("docker_env"), dict):
+        merged = dict(container_config.get("docker_env") or {})
+        merged.update(overrides["docker_env"])
+        container_config["docker_env"] = merged
+    if isinstance(overrides.get("docker_extra_args"), list):
+        base = list(container_config.get("docker_extra_args") or [])
+        base.extend(overrides["docker_extra_args"])
+        container_config["docker_extra_args"] = base
+    return container_config
 
 
 # Configuration from environment variables
@@ -1941,6 +1985,9 @@ def terminal_tool(
                                 "docker_persist_across_processes": config.get("docker_persist_across_processes", True),
                                 "docker_orphan_reaper": config.get("docker_orphan_reaper", True),
                             }
+                            container_config = _merge_container_overrides(
+                                container_config, overrides
+                            )
 
                         local_config = None
                         if env_type == "local":
